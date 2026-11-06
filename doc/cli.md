@@ -68,6 +68,29 @@ The default model is PREM. The command writes `<model>.smooth.bm` for
 Use `--ngll`, `--element-size-km`, or `--no-plot` to change the smoothing
 grid or outputs. The default grid spacing is 1 km.
 
+Add `--with-attenuation` (or `--with-att`) to include native `qka` and `qmu`
+while preserving their original discontinuities:
+
+```bash
+axisemlib smooth --model ak135 --with-att --output-dir ../axisem/MESHER
+```
+
+At each mantle Q jump, both output files contain two rows at the same depth,
+one for each side of the interface. Velocity and density remain smoothed and
+have identical values on those two rows. Core Q remains native, including its
+discontinuities. The `.txt` profile columns become
+`negative_depth_km vp vs rho qka qmu`; without the flag they remain
+`negative_depth_km vp vs rho`, and both Q columns in `.smooth.bm` remain `9999`.
+
+Use `--smooth-att` to include attenuation and optionally smooth mantle `1/qka`
+and `1/qmu`, then convert back to Q. It implies `--with-att` and uses the same
+grid and `--sigma-km` as velocity and density. Core Q remains unsmoothed.
+
+The plot shows original and smoothed Vs, plus native Qmu when attenuation is
+included. With `--smooth-att`, the Qmu panel also shows the smoothed profile.
+The Python API accepts `generate_model(..., with_attenuation=True)` for native
+Q or `generate_model(..., smooth_attenuation=True)` for inverse-Q smoothing.
+
 ## `axisemlib prepare`
 
 `axisemlib prepare` creates one event's `CMTSOLUTION`, `STATIONS`, and

@@ -38,6 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
     model_options.add_argument("--element-size-km", type=float, default=1.0)
     model_options.add_argument("--output-dir", type=Path, default=Path("."))
     model_options.add_argument("--no-plot", action="store_true")
+    model_options.add_argument(
+        "--with-attenuation", "--with-att", action="store_true",
+        help="Include native Qka and Qmu, preserving attenuation discontinuities",
+    )
+    model_options.add_argument(
+        "--smooth-att", action="store_true",
+        help="Include attenuation and smooth mantle inverse Q using --sigma-km",
+    )
     commands.add_parser(
         "smooth", parents=[model_options], help="Generate a smoothed AxiSEM model"
     )
@@ -94,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             external, profile = generate_model(
                 args.model, args.sigma_km, args.ngll,
                 args.element_size_km, args.output_dir, not args.no_plot,
+                with_attenuation=args.with_attenuation,
+                smooth_attenuation=args.smooth_att,
             )
         except ValueError as exc:
             parser.error(str(exc))
