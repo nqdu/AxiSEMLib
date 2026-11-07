@@ -14,6 +14,7 @@ import re
 EARTH_RADIUS_M = 6371000.0
 NGLL2 = 25
 FACE_FILE = re.compile(r'proc(\d+)_wavefield_discontinuity_faces')
+PHYSICS_PHASE = {'ac': 1, 'el': 0}
 
 
 def _processor_face_files(specfem_db: str | Path) -> list[tuple[int, Path]]:
@@ -121,6 +122,108 @@ def _boundary_face_fields(db: AxiBasicDB, iface: int, cmtfile: str,
     chi = db.syn_surface_wavefield(
         iface, cmtfile=cmtfile, print_output=False)
     return displacement, chi
+
+
+def _physics_boundary_face_map(db: AxiBasicDB, mesh):
+    """Map mesh physics blocks to the rank/local-face order used by merge."""
+    unsupported = {
+        physics: sum(mesh.face_count(rank, physics) for rank in range(mesh.nprocs))
+        for physics in ('poro', 'gr')
+    }
+    unsupported = {name: count for name, count in unsupported.items() if count}
+    if unsupported:
+        raise ValueError(
+            f"physics coupling supports only acoustic and elastic faces; found {unsupported}")
+
+    expected_phases = []
+    face_map = {}
+    for block in mesh.iter_blocks():
+        face_map[(block.rank, block.physics)] = block.face_indices.copy()
+        expected_phases.extend([PHYSICS_PHASE[block.physics]] * block.nfaces)
+
+    mesh_face_count = int(mesh.face_offsets[-1])
+    if mesh_face_count != len(db.face_phase):
+        raise ValueError(
+            f"AxiSEM has {len(db.face_phase)} boundary faces; "
+            f"physics mesh needs {mesh_face_count}")
+    expected_phases_array = np.asarray(expected_phases, dtype=int)
+    if not np.array_equal(expected_phases_array, db.face_phase):
+        mismatch = np.flatnonzero(expected_phases_array != db.face_phase)
+        first = int(mismatch[0]) if len(mismatch) else -1
+        raise ValueError(
+            f"AxiSEM boundary phase differs from physics face {first}; regenerate "
+            "boundary_faces.dat with `axisemlib merge cube2sph mesh.h5 "
+            "boundary_faces.dat --h5`")
+    return face_map
+
+
+def _write_physics_boundary_file(db: AxiBasicDB, block, face_ids: np.ndarray,
+                                 cmtfile: str | Path, output_file: str | Path,
+                                 target_time: np.ndarray) -> None:
+    """Write one raw, time-major acoustic or elastic rank file."""
+    if block.physics not in PHYSICS_PHASE:
+        raise ValueError(f"unsupported physics {block.physics!r}")
+    if block.nfaces != len(face_ids):
+        raise ValueError("physics block and AxiSEM face counts differ")
+    if block.nfaces == 0:
+        return
+
+    output_file = Path(output_file)
+    temporary = output_file.with_name(f".{output_file.name}.tmp.{os.getpid()}")
+    component_shape = (3,) if block.physics == 'el' else ()
+    shape = (len(target_time), 3, block.nfaces, NGLL2, *component_shape)
+    output = np.memmap(temporary, dtype='f4', mode='w+', shape=shape)
+    completed = False
+    try:
+        source_time = db.sample_time
+        fmax = 1.0 / db.dominant_T0
+        for local_face, iface in enumerate(face_ids):
+            iface = int(iface)
+            expected_phase = PHYSICS_PHASE[block.physics]
+            if int(db.face_phase[iface]) != expected_phase:
+                raise ValueError(
+                    f"AxiSEM face {iface} has phase {db.face_phase[iface]}, "
+                    f"expected {expected_phase} for {block.physics}")
+            field, derived = _boundary_face_fields(db, iface, str(cmtfile))
+
+            if block.physics == 'el':
+                traction = _surface_traction(derived, block.normals[local_face])
+                for row in range(NGLL2):
+                    for component in range(3):
+                        displacement, acceleration = resample_axisem(
+                            source_time, field[row, component], target_time,
+                            deriv_order=2, f_dom=fmax)
+                        output[:, 0, local_face, row, component] = displacement
+                        output[:, 1, local_face, row, component] = acceleration
+                        output[:, 2, local_face, row, component], _ = resample_axisem(
+                            source_time, traction[row, component], target_time,
+                            deriv_order=0, f_dom=fmax)
+            else:
+                for row in range(NGLL2):
+                    chi, ddchi = resample_axisem(
+                        source_time, derived[row], target_time,
+                        deriv_order=2, f_dom=fmax)
+                    normal_displacement = np.einsum(
+                        'ct,c->t', field[row], block.normals[local_face, row])
+                    un, _ = resample_axisem(
+                        source_time, normal_displacement, target_time,
+                        deriv_order=0, f_dom=fmax)
+                    output[:, 0, local_face, row] = chi
+                    output[:, 1, local_face, row] = ddchi
+                    output[:, 2, local_face, row] = un
+
+        output.flush()
+        completed = True
+    finally:
+        del output
+        if not completed:
+            temporary.unlink(missing_ok=True)
+
+    expected_size = int(np.prod(shape)) * np.dtype('f4').itemsize
+    if temporary.stat().st_size != expected_size:
+        temporary.unlink(missing_ok=True)
+        raise IOError(f"{temporary}: expected {expected_size} bytes")
+    os.replace(temporary, output_file)
 
 
 def read_boundary_points(
@@ -906,3 +1009,53 @@ def coupling_cube2sph(param: dict[str, Any]) -> None:
             get_wavefield_sph_boundary(args)
         else:
             get_wavefield_sph(args)
+
+
+def coupling_physics(param: dict[str, Any]) -> None:
+    """Write physics-separated discontinuity fields from a mesh HDF5 surface."""
+    from .physics_surface import PhysicsBoundaryMesh, resolve_physics_mesh
+
+    mesh_path = resolve_physics_mesh(param['SPECFEM_DB'])
+    surface = str(param.get('PHYSICS_SURFACE', 'discontinuity'))
+
+    boundary_file = Path(param['AXISEM_DIR']) / 'MZZ/Data/boundary_wavefields.nc4'
+    if not boundary_file.is_file():
+        raise FileNotFoundError(
+            f'{boundary_file} is required for physics coupling; generate '
+            'boundary_faces.dat with `axisemlib merge cube2sph mesh.h5 '
+            'boundary_faces.dat --h5` and rerun AxiSEM')
+
+    db = AxiBasicDB()
+    db.read_basic(str(boundary_file))
+    db.set_iodata(param['AXISEM_DIR'])
+    if not db._boundary_mode:
+        db.close()
+        raise ValueError('physics coupling requires an AxiSEM boundary database')
+
+    comm = MPI.COMM_WORLD
+    worker_rank = comm.Get_rank()
+    worker_count = comm.Get_size()
+    target_time = (np.arange(int(param['nt'])) * float(param['dt'])
+                   + float(param['t0']))
+    cmtfile = Path(param['AXISEM_DIR']) / 'CMTSOLUTION'
+    output_dir = Path(param['OUTPUT_DIR'])
+
+    try:
+        with PhysicsBoundaryMesh(mesh_path, surface) as mesh:
+            face_map = _physics_boundary_face_map(db, mesh)
+            start, end = allocate_task(mesh.nprocs, worker_count, worker_rank)
+            for target_rank in range(start, end + 1):
+                for physics in ('ac', 'el'):
+                    block = mesh.read_block(target_rank, physics)
+                    if block.nfaces == 0:
+                        continue
+                    output_file = output_dir / (
+                        f'discontinuity_{physics}.bin.rank.{target_rank:05d}')
+                    print(
+                        f'Synthesizing {block.nfaces} {physics} faces for target '
+                        f'rank {target_rank}: {output_file}', flush=True)
+                    _write_physics_boundary_file(
+                        db, block, face_map[(target_rank, physics)], cmtfile,
+                        output_file, target_time)
+    finally:
+        db.close()
