@@ -56,6 +56,7 @@ class AxiBasicDB:
         self.xxi = fio['Mesh/mesh_xi'][:]
         self.xphi = fio['Mesh/mesh_phi'][:]
         self.xeta = fio['Mesh/mesh_eta'][:]
+        self._read_attenuation(fio, fio['Mesh'])
 
         # check if the media contains acoustic elements
         self.is_elastic = np.zeros((self.nspec),dtype=bool)
@@ -103,6 +104,41 @@ class AxiBasicDB:
 
         # field cache
         self._field_cache:dict[tuple[str,int],np.ndarray] = {}
+        self._stress_cache:dict[tuple[str,int],np.ndarray] = {}
+
+    def _read_attenuation(self, metadata:h5py.File, mesh:h5py.Group) -> None:
+        """Load the solid Q model and the SLS definition from NetCDF metadata."""
+        enabled = bool(np.asarray(metadata.attrs.get('attenuation_enabled', 0)).reshape(-1)[0])
+        self.attenuation_enabled = enabled
+        self.sls_model = None
+        self.xqmu = None
+        self.xqkappa = None
+        if not enabled:
+            return
+
+        required_attributes = (
+            'sls_f_min_hz', 'sls_f_max_hz', 'sls_f_reference_hz',
+            'sls_frequency_hz', 'sls_basic_coefficients',
+        )
+        missing = [name for name in required_attributes if name not in metadata.attrs]
+        if missing:
+            raise ValueError('Attenuating database is missing SLS metadata: '
+                             + ', '.join(missing))
+        if 'mesh_Qmu' not in mesh or 'mesh_Qka' not in mesh:
+            raise ValueError('Attenuating database is missing mesh_Qmu or mesh_Qka')
+
+        from .attenuation import SLSModel
+        self.sls_model = SLSModel(
+            f_min=float(np.asarray(metadata.attrs['sls_f_min_hz']).reshape(-1)[0]),
+            f_max=float(np.asarray(metadata.attrs['sls_f_max_hz']).reshape(-1)[0]),
+            f_reference=float(np.asarray(metadata.attrs['sls_f_reference_hz']).reshape(-1)[0]),
+            frequencies=np.atleast_1d(
+                np.asarray(metadata.attrs['sls_frequency_hz'], dtype=float)),
+            basic_coefficients=np.atleast_1d(
+                np.asarray(metadata.attrs['sls_basic_coefficients'], dtype=float)),
+        )
+        self.xqmu = mesh['mesh_Qmu'][:]
+        self.xqkappa = mesh['mesh_Qka'][:]
 
     def _read_boundary_basic(self,boundary_file:Path) -> None:
         """Read the selected boundary mesh and metadata from a solver run."""
@@ -150,6 +186,7 @@ class AxiBasicDB:
             self.xxi = mesh['mesh_xi'][:]
             self.xphi = mesh['mesh_phi'][:]
             self.xeta = mesh['mesh_eta'][:]
+            self._read_attenuation(source, mesh)
             self.xrho = mesh['mesh_rho'][:]
             self.is_elastic = np.mean(self.xmu, axis=(1, 2)) >= 1.0e-5
             self.nspec_el = int(self.is_elastic.sum())
@@ -200,6 +237,7 @@ class AxiBasicDB:
         self.iodict = {}
         self._nc_handles = {}
         self._field_cache = {}
+        self._stress_cache = {}
         self._is_dof_file = False
     
     def __copy__(self):
@@ -213,6 +251,7 @@ class AxiBasicDB:
             db.iodict = {}
             db._nc_handles = {}
             db._field_cache = {}
+            db._stress_cache = {}
             return db
 
         db = AxiBasicDB()
@@ -221,6 +260,7 @@ class AxiBasicDB:
         db.nspec = self.nspec
         db.nctrl = self.nctrl
         db.ngll  = self.ngll
+        db._boundary_mode = False
 
         # attributes
         db.dtsamp = self.dtsamp
@@ -228,6 +268,7 @@ class AxiBasicDB:
         db.nt = self.nt
         db.nglob = self.nglob
         db.t0 = self.t0
+        db.dominant_T0 = self.dominant_T0
     
         # source parameters
         db.evdp = self.evdp
@@ -236,7 +277,7 @@ class AxiBasicDB:
         db.mag = self.mag
 
         # rotation matrix
-        db.rot_mat = self.rot_s * 1.
+        db.rot_s = self.rot_s * 1.
 
         # read mesh 
         db.mesh_s = self.mesh_s.copy()
@@ -264,12 +305,23 @@ class AxiBasicDB:
         db.gll = self.gll.copy()
         db.glj = self.glj.copy()
 
-        # elastic moduli
-        db.mu = self.mu
-        db.lamda = self.lamda
+        db.xmu = self.xmu
+        db.xlamda = self.xlamda
+        db.xxi = self.xxi
+        db.xphi = self.xphi
+        db.xeta = self.xeta
+        db.attenuation_enabled = self.attenuation_enabled
+        db.sls_model = self.sls_model
+        db.xqmu = self.xqmu
+        db.xqkappa = self.xqkappa
+        db.is_elastic = self.is_elastic
+        db.nspec_el = self.nspec_el
+        db.nspec_ac = self.nspec_ac
 
         # data file dict
         db.iodict = {}
+        db._field_cache = {}
+        db._stress_cache = {}
 
         return db
 
@@ -376,6 +428,7 @@ class AxiBasicDB:
         self._nc_handles = {}
         self.iodict = {}
         self._field_cache = {}
+        self._stress_cache = {}
     
     def set_source(self,evla:float,evlo:float):
         """
@@ -684,87 +737,59 @@ class AxiBasicDB:
         stress : np.ndarray
                 shape(6,nt), ess,epp,ezz,epz,esz,esp
         """
-        from .sem_funcs import lagrange_interpol_2D_td,strain_td,find_theta
-        from .utils import c_ijkl_ani
-        nt = self.nt 
-        ngll = self.ngll
-    
-        # cache element
-        utemp = np.zeros((3,ngll,ngll,nt),dtype=float)
-        
-        # dataset
-        utemp[0,...] = self._get_field_elem(stype,'disp_s',elemid)
-        utemp[2,...] = self._get_field_elem(stype,'disp_z',elemid)
-        utemp[1,...] = self._get_field_elem(stype,'disp_p',elemid)
+        from .sem_funcs import lagrange_interpol_2D_td
 
-        # Material arrays already have the C-order (eta, xi) mesh layout.
-        xmu = self.xmu[elemid]
-        xlam = self.xlamda[elemid]
-        xxi = self.xxi[elemid]
-        xphi = self.xphi[elemid]
-        xeta = self.xeta[elemid]
-
-        # gll/glj array
-        sgll = self.gll
+        sgll = self.glj if self.axis[elemid] == 1 else self.gll
         zgll = self.gll
-        is_axi = self.axis[elemid] == 1
-        if is_axi:
-            sgll = self.glj
-
-        # control points
-        skel = self._element_skeleton(elemid)
-        eltype = self.eltype[elemid]
-
-        if self.axis[elemid]:
-            G = self.G2 
-            GT = self.G1T 
-        else:
-            G = self.G2 
-            GT = self.G2T 
-
-        # Compute strain as (component, eta, xi, time).
-        etype = self._get_excitation_type(stype)
-        e = strain_td(utemp,G,GT,sgll,zgll,ngll-1,self.nt,
-                        skel,eltype,self.axis[elemid]==1,etype)
-        
-        theta = find_theta(sgll,zgll,skel,eltype)
-
-        # get elastic tensor c21
-        c11 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 1, 1)[:,:,None]
-        c12 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 2, 2)[:,:,None]
-        c13 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 3, 3)[:,:,None]
-        c15 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 3, 1)[:,:,None]
-        c22 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 2, 2)[:,:,None]
-        c23 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 3, 3)[:,:,None]
-        c25 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 3, 1)[:,:,None]
-        c33 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 3, 3, 3)[:,:,None]
-        c35 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 3, 3, 1)[:,:,None]
-        c44 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 3, 2, 3)[:,:,None]
-        c46 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 3, 1, 2)[:,:,None]
-        c55 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 1, 3, 1)[:,:,None]
-        c66 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 2, 1, 2)[:,:,None]
-        c14 = 0.; c26 = 0.; c36 = 0.; c24 = 0.
-        c16 = 0.; c45 = 0.; c56 = 0.; c34 = 0.
-
-        # compute stress
-        stress = e * 0.
-        e[3:6] = 2. * e[3:6]
-
-        # Compute stress components explicitly using Voigt notation
-        stress[0] = c11 * e[0] + c16 * e[5] + c12 * e[1] + c15 * e[4] + c14 * e[3] + c13 * e[2]  # sxx → s[..., 0]
-        stress[1] = c12 * e[0] + c26 * e[5] + c22 * e[1] + c25 * e[4] + c24 * e[3] + c23 * e[2]  # syy → s[..., 1]
-        stress[2] = c13 * e[0] + c36 * e[5] + c23 * e[1] + c35 * e[4] + c34 * e[3] + c33 * e[2]  # szz → s[..., 2]
-        stress[3] = c14 * e[0] + c46 * e[5] + c24 * e[1] + c45 * e[4] + c44 * e[3] + c34 * e[2]  # syz → s[..., 3]
-        stress[4] = c15 * e[0] + c56 * e[5] + c25 * e[1] + c55 * e[4] + c45 * e[3] + c35 * e[2]  # sxz → s[..., 4]
-        stress[5] = c16 * e[0] + c66 * e[5] + c26 * e[1] + c56 * e[4] + c46 * e[3] + c36 * e[2]  # sxy → s[..., 5]
+        stress = self._get_stress_element(elemid, stype)
 
         # interpolate 
         # es shape(6,nt)
-        sigma = np.zeros((6,nt))
+        sigma = np.zeros((6, self.nt))
         for j in range(6):
             sigma[j,:] = lagrange_interpol_2D_td(sgll,zgll,stress[j],xi,eta)
         
         return sigma
+
+    def _get_stress_element(self, elemid:int, stype:str) -> np.ndarray:
+        """Compute and cache the six stress histories at an element's GLL nodes."""
+        from .sem_funcs import strain_td,find_theta
+
+        cache_key = (stype, elemid)
+        if cache_key in self._stress_cache:
+            return self._stress_cache[cache_key]
+
+        ngll = self.ngll
+        utemp = np.zeros((3,ngll,ngll,self.nt),dtype=float)
+        utemp[0,...] = self._get_field_elem(stype,'disp_s',elemid)
+        utemp[2,...] = self._get_field_elem(stype,'disp_z',elemid)
+        utemp[1,...] = self._get_field_elem(stype,'disp_p',elemid)
+
+        is_axi = self.axis[elemid] == 1
+        sgll = self.glj if is_axi else self.gll
+        zgll = self.gll
+        skel = self._element_skeleton(elemid)
+        eltype = self.eltype[elemid]
+        GT = self.G1T if is_axi else self.G2T
+        strain = strain_td(
+            utemp,self.G2,GT,sgll,zgll,ngll-1,self.nt,
+            skel,eltype,is_axi,self._get_excitation_type(stype))
+        theta = find_theta(sgll,zgll,skel,eltype)
+        stress = self._apply_constitutive_law(strain, elemid, theta)
+        self._stress_cache[cache_key] = stress
+        return stress
+
+    def _apply_constitutive_law(self, strain, elemid, theta):
+        """Apply the elastic or solid-viscoelastic material at one element."""
+        from .attenuation import elastic_stress, viscoelastic_stress
+
+        material = (self.xlamda[elemid], self.xmu[elemid], self.xxi[elemid],
+                    self.xphi[elemid], self.xeta[elemid], theta)
+        if self.attenuation_enabled and self.is_elastic[elemid]:
+            return viscoelastic_stress(
+                strain, *material, self.xqkappa[elemid], self.xqmu[elemid],
+                self.sls_model, self.dtsamp)
+        return elastic_stress(strain, *material)
     
     def _get_eq_moment(self,elemid,xi,eta,norm_spz,stype):
         """
@@ -790,7 +815,6 @@ class AxiBasicDB:
         """
         # get stress
         from .sem_funcs import lagrange_interpol_2D_td,find_theta
-        from .utils import c_ijkl_ani
         nt = self.nt 
         ngll = self.ngll
     
@@ -807,15 +831,11 @@ class AxiBasicDB:
         e[0] = norm_spz[0] * utemp[0]
         e[1] = norm_spz[1] * utemp[1]
         e[2] = norm_spz[2] * utemp[2]
-        e[3] = norm_spz[1] * utemp[2] + norm_spz[2] * utemp[1]
-        e[4] = norm_spz[0] * utemp[2] + norm_spz[2] * utemp[0]
-        e[5] = norm_spz[0] * utemp[1] + norm_spz[1] * utemp[0]
-
-        xmu = self.xmu[elemid]
-        xlam = self.xlamda[elemid]
-        xxi = self.xxi[elemid]
-        xphi = self.xphi[elemid]
-        xeta = self.xeta[elemid]
+        # Store tensor shear strains; the constitutive helper converts them to
+        # engineering shear, preserving the former equivalent-moment formula.
+        e[3] = 0.5 * (norm_spz[1] * utemp[2] + norm_spz[2] * utemp[1])
+        e[4] = 0.5 * (norm_spz[0] * utemp[2] + norm_spz[2] * utemp[0])
+        e[5] = 0.5 * (norm_spz[0] * utemp[1] + norm_spz[1] * utemp[0])
 
         # gll/glj array
         sgll = self.gll
@@ -831,31 +851,7 @@ class AxiBasicDB:
         # find theta
         theta = find_theta(sgll,zgll,skel,eltype)
 
-        # get elastic tensor c21
-        c11 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 1, 1)[:,:,None]
-        c12 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 2, 2)[:,:,None]
-        c13 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 3, 3)[:,:,None]
-        c15 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 1, 3, 1)[:,:,None]
-        c22 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 2, 2)[:,:,None]
-        c23 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 3, 3)[:,:,None]
-        c25 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 2, 3, 1)[:,:,None]
-        c33 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 3, 3, 3)[:,:,None]
-        c35 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 3, 3, 1)[:,:,None]
-        c44 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 3, 2, 3)[:,:,None]
-        c46 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 2, 3, 1, 2)[:,:,None]
-        c55 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 3, 1, 3, 1)[:,:,None]
-        c66 = c_ijkl_ani(xlam,xmu,xxi,xphi,xeta,theta, 0., 1, 2, 1, 2)[:,:,None]
-        c14 = 0.; c26 = 0.; c36 = 0.; c24 = 0.
-        c16 = 0.; c45 = 0.; c56 = 0.; c34 = 0.
-
-        # Compute stress components explicitly using Voigt notation
-        stress = e * 0.
-        stress[0] = c11 * e[0] + c16 * e[5] + c12 * e[1] + c15 * e[4] + c14 * e[3] + c13 * e[2]  # sxx → s[..., 0]
-        stress[1] = c12 * e[0] + c26 * e[5] + c22 * e[1] + c25 * e[4] + c24 * e[3] + c23 * e[2]  # syy → s[..., 1]
-        stress[2] = c13 * e[0] + c36 * e[5] + c23 * e[1] + c35 * e[4] + c34 * e[3] + c33 * e[2]  # szz → s[..., 2]
-        stress[3] = c14 * e[0] + c46 * e[5] + c24 * e[1] + c45 * e[4] + c44 * e[3] + c34 * e[2]  # syz → s[..., 3]
-        stress[4] = c15 * e[0] + c56 * e[5] + c25 * e[1] + c55 * e[4] + c45 * e[3] + c35 * e[2]  # sxz → s[..., 4]
-        stress[5] = c16 * e[0] + c66 * e[5] + c26 * e[1] + c56 * e[4] + c46 * e[3] + c36 * e[2]  # sxy → s[..., 5]
+        stress = self._apply_constitutive_law(e, elemid, theta)
 
         # interpolate 
         # es shape(6,nt)

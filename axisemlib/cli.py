@@ -14,9 +14,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     merge = commands.add_parser("merge", help="Build AxiSEM boundary_faces.dat")
     merge.add_argument("system", choices=("cube2sph", "cart"))
-    merge.add_argument("input_dir", type=Path, help="SPECFEM DATABASES_MPI directory")
+    merge.add_argument("input_path", type=Path,
+                       help="SPECFEM directory or mesh.h5")
     merge.add_argument("output_file", type=Path, help="AxiSEM boundary_faces.dat path")
     merge.add_argument("--utm-zone", type=int, help="UTM zone required for cart input")
+    merge.add_argument("--h5", action="store_true",
+                       help="read cube2sph faces from a mesh HDF5 file")
+    merge.add_argument("--surface", default="discontinuity",
+                       help="HDF5 boundary surface name")
 
     seismogram = commands.add_parser(
         "seismogram", help="Sum and rotate recorded seismograms to NEZ"
@@ -50,6 +55,16 @@ def build_parser() -> argparse.ArgumentParser:
         "smooth", parents=[model_options], help="Generate a smoothed AxiSEM model"
     )
 
+    fit_sls = commands.add_parser(
+        "fit-attenuation", aliases=("fit-sls",),
+        help="Fit Q-independent generalized-SLS attenuation coefficients",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    from .fit_sls import add_arguments as add_fit_sls_arguments
+
+    add_fit_sls_arguments(fit_sls)
+    fit_sls.set_defaults(_fit_sls_parser=fit_sls)
+
     prepare = commands.add_parser(
         "prepare", help="Prepare one AxiSEM injection event",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -69,12 +84,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "merge":
         if args.system == "cart" and args.utm_zone is None:
             parser.error("merge cart requires --utm-zone")
-        if args.system == "cube2sph" and args.utm_zone is not None:
+        if args.system != "cart" and args.utm_zone is not None:
             parser.error("--utm-zone applies only to merge cart")
+        if args.h5 and args.system != "cube2sph":
+            parser.error("--h5 applies only to merge cube2sph")
         from .surface_merge import merge_surfaces
 
         sources = merge_surfaces(
-            args.input_dir, args.output_file, args.system, args.utm_zone
+            args.input_path, args.output_file, args.system, args.utm_zone,
+            h5=args.h5, surface=args.surface,
         )
         print(f"Wrote {len(sources)} faces to {args.output_file}")
         return 0
@@ -109,6 +127,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
         print(f"Wrote {external} and {profile}")
         return 0
+
+    if args.command in ("fit-attenuation", "fit-sls"):
+        from .fit_sls import run_from_args
+
+        return run_from_args(args, args._fit_sls_parser)
 
     if args.command == "prepare":
         from .prepare_axisem_injection import prepare_inputs
