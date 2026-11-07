@@ -55,7 +55,8 @@ You must edit two primary configuration files: `inparam_basic` and `inparam_adva
 
 ### 1. `inparam_basic`
 * Set `SEISMOGRAM_LENGTH` to your requirements.
-* Set `ATTENUATION` to `false` (the current version supports anisotropic elastic models only).
+* Set `ATTENUATION` to `true` for solid viscoelastic propagation, or `false`
+  for a purely elastic run. Fluid attenuation is not supported.
 * Adjust `SIMULATION_TYPE`. If it is not set to `moment`, you must also edit `inparam_source`.
 
 ### 2. `inparam_advanced`
@@ -86,6 +87,40 @@ KERNEL_COLAT_MAX    100.
 KERNEL_RMIN         5000.
 KERNEL_RMAX         6372.
 ```
+
+For a solid viscoelastic database, generate one Q-independent SLS model and
+make AxiSEM read it:
+
+```bash
+axisemlib fit-attenuation --fmin 0.001 --fmax 1.0 --fref 1.0 --Q 100 \
+  --seed 1 --sls-out ../axisem/SOLVER/external_sls_coefs.dat
+```
+
+The command fits five SLS mechanisms by default; use `--N` to change the
+count. `--Q` is an optional diagnostic/evaluation Q (default 50), not a model
+parameter. The exported basic coefficients are
+`tau_linear * Q_target`, which is Q-independent, and AxiSEM divides them by
+the local `Qmu` or `Qkappa`. The diagnostic figure is written to
+`sls_fit.png`; add `--show` to display it interactively. Configure the same
+frequency band, reference frequency, and mechanism count in
+`inparam_advanced`:
+
+```text
+NR_LIN_SOLIDS              5
+F_MIN                      0.001
+F_MAX                      1.0
+F_REFERENCE                1.0
+USING_EXTERNAL_SLS_COEFS   true
+EXTERNAL_SLS_COEFS_FILE    external_sls_coefs.dat
+COARSE_GRAINED             false
+```
+
+AxiSEM validates all four frequency/count settings against the file, applies
+its established `fast_correct`, and records the solid Q fields and basic SLS
+model in NetCDF. AxiBasicDB uses the accurate closed-form correction when it
+reconstructs solid stress. Start wavefield dumping before the signal reaches
+the selected region so that the reconstructed memory variables have a zero
+initial state.
 
 > **Note:** To save boundary faces, set
 > `SAVE_BDRY_FACES true` alongside `KERNEL_WAVEFIELDS true` and `USE_NETCDF true`,
@@ -119,6 +154,7 @@ SPECFEM's `DATABASES_MPI` files:
 ```bash
 axisemlib merge cube2sph SPECFEM_DB boundary_faces.dat
 axisemlib merge cart SPECFEM_DB boundary_faces.dat --utm-zone 10
+axisemlib merge cube2sph mesh.h5 boundary_faces.dat --h5 --surface discontinuity
 ```
 
 For `cube2sph`, the script reads `proc??????_wavefield_discontinuity_faces`
@@ -132,6 +168,33 @@ the file's elevation `z` in meters. Cartesian rows contain
 header line of each `proc*_normal.txt` file.
 The three-column `cube2sph` form is sufficient to build the AxiSEM input;
 the coupling driver still needs face normals to calculate traction.
+
+With `--h5`, the Cube2sph merge reads
+`mesh.h5:/boundary_surfaces/discontinuity`. The surface is partitioned by
+target rank with `nfaces`; each rank's flattened `face_ptr` row gives the
+contiguous `ac`, `el`, `poro`, and `gr` face ranges. All faces are exported in
+rank and local-face order. Coordinates are read through `face_ielem`,
+`gll_nodes`, `connectivity`, and `globcoord`, interpreted as geocentric
+Earth-centered XYZ metres, and passed through the normal Cube2sph coordinate
+conversion. The output has three columns, and AxiSEM determines each phase
+from the center point of the face. Acoustic and elastic faces must therefore
+extend into their respective materials instead of being coincident on the
+interface. Physics-separated coupling currently supports meshes containing
+only acoustic and elastic faces.
+
+A small two-rank CMB smoke-test mesh, containing two acoustic and two elastic
+faces per rank by default, can be generated with:
+
+```bash
+python EXAMPLES/physics/make_cmb_test_mesh.py cmb_test_mesh.h5
+axisemlib merge cube2sph cmb_test_mesh.h5 boundary_faces.dat --h5
+```
+
+This synthetic file tests AxiSEM location and coupling I/O; production runs
+should use the `discontinuity` surface written by the target mesher. Its radial
+faces have one five-node edge on the CMB and extend into the outer core or
+mantle, making phase detection unambiguous. See `EXAMPLES/physics/README.md`
+for the complete example.
 
 Each consecutive 25 input rows becomes one face. Files are merged by ascending
 numeric processor number, and `iface` is the zero-based cumulative face count;
@@ -243,12 +306,13 @@ points. Equivalent-force coupling still derives acoustic traction from `ddchi`.
 
 To explore the library's capabilities, navigate to the `EXAMPLES/` directory. Configuration is handled via a `YAML` file, which allows you to define paths, coupling methods, and time windows.
 
-Two examples are provided, one for each SPECFEM coordinate system:
+Three coupling examples are provided:
 
 | Example | `SPECFEM_SYSTEM` | `coupling_method` | Target code |
 |---|---|---|---|
 | `EXAMPLES/specfem3d_cart` | `cart` | `wd` | SPECFEM3D (Cartesian, UTM) |
 | `EXAMPLES/cube2sph` | `cube2sph` | `wd` | SPECFEM3D with Cube2sph (spherical, Earth-centered) |
+| `EXAMPLES/physics` | `physics` | `wd` | Physics-separated WaveSem3D boundary fields |
 
 Each example directory contains `param.yaml`. From that directory, run
 `mpirun -n <N> axisemlib coupling param.yaml` after setting its paths. The
@@ -260,7 +324,8 @@ which you launch the command.
 ### Required Files
 
 #### 1. AxiSEM database (`AXISEM_DIR`)
-Both examples need the same AxiSEM output, i.e. the simulation directory created by `submit.csh` (e.g. `SOLVER/ak135.<event>`):
+All examples need an AxiSEM simulation directory created by `submit.csh`
+(for example `SOLVER/ak135.<event>`):
 ```
 AXISEM_DIR/
 ├── CMTSOLUTION                       # source used by the simulation
@@ -272,8 +337,9 @@ AXISEM_DIR/
 ```
 The `disp_*.bin` files are produced by the [Transpose Output Field](#transpose-output-field) step, so it must be run first.
 
-#### 2. Boundary points (`SPECFEM_DB`)
-These files describe the injection boundary and are read from `SPECFEM_DB` (usually `${SPECFEM_DIR}/DATABASES_MPI`). One file (or pair of files) is needed per SPECFEM processor.
+#### 2. Boundary geometry
+All modes use `SPECFEM_DB`. For the SPECFEM modes it is usually
+`${SPECFEM_DIR}/DATABASES_MPI`; for physics mode it is the target `mesh.h5`.
 
 **`specfem3d_cart`**: `proc??????_normal.txt`
 
@@ -298,11 +364,19 @@ Both use Earth-centered Cartesian coordinates in m, with no header line.
   ```
   Files may be empty for processors that do not touch the boundary.
 
+**`physics`**: `SPECFEM_DB` points to `mesh.h5`.
+`PHYSICS_SURFACE` can select another boundary surface, but defaults to
+`discontinuity`. This mode requires AxiSEM `boundary_wavefields.nc4`; its
+`boundary_faces.dat` must be generated from the same mesh with `axisemlib
+merge cube2sph mesh.h5 boundary_faces.dat --h5`.
+
 #### 3. Output (`OUTPUT_DIR`)
 | Example | Output files | Content per time step |
 |---|---|---|
 | `specfem3d_cart` | `proc??????_sol_axisem` | velocity and traction |
 | `cube2sph` | `proc??????_wavefield_discontinuity.bin` | displacement, acceleration and traction |
+| `physics` | `discontinuity_ac.bin.rank.?????` | raw float32 `[chi][ddchi][u_n]`, each `(nfaces_ac,25)` |
+| `physics` | `discontinuity_el.bin.rank.?????` | raw float32 `[u][a][t]`, each `(nfaces_el,25,3)` |
 
 ### Example Configuration (`param.yaml`)
 
@@ -313,7 +387,7 @@ Both use Earth-centered Cartesian coordinates in m, with no header line.
 AXISEM_DIR: ../../../axisem/SOLVER/ak135
 SPECFEM_DB: ~/SPECFEM/DATABASES_MPI    # Path to ${SPECFEM_DIR}/DATABASES_MPI
 SPECFEM_DATA: ~/SPECFEM/DATA           # Only needed for equivalent forces coupling
-SPECFEM_SYSTEM: 'cube2sph'             # Options: 'cart' or 'cube2sph'
+SPECFEM_SYSTEM: 'cube2sph'             # Options: 'cart', 'cube2sph', or 'physics'
 OUTPUT_DIR: './OUTPUT_DIR'
 
 # Coupling Methods

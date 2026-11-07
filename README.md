@@ -25,9 +25,11 @@ routines. Use an environment with an MPI library available.
 
 ```bash
 axisemlib merge cube2sph SPECFEM_DB ../axisem/SOLVER/boundary_faces.dat
+axisemlib merge cube2sph mesh.h5 ../axisem/SOLVER/boundary_faces.dat --h5 --surface discontinuity
 axisemlib seismogram AXISEM_RUN --output-dir SEISMOGRAMS
 axisemlib transpose 2.0 AXISEM_RUN
 axisemlib smooth --model ak135 --output-dir ../axisem/MESHER
+axisemlib fit-attenuation --fmin 0.001 --fmax 1 --fref 1 --N 5 --Q 100 --sls-out external_sls_coefs.dat --show
 axisemlib prepare --region-box 114 132 41 46 450 --t0-injection 1166.926174
 mpirun -n 8 axisemlib coupling param.yaml
 ```

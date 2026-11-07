@@ -13,12 +13,20 @@ repository.
 ```bash
 axisemlib merge cube2sph SPECFEM_DB ../axisem/SOLVER/boundary_faces.dat
 axisemlib merge cart SPECFEM_DB ../axisem/SOLVER/boundary_faces.dat --utm-zone 10
+axisemlib merge cube2sph mesh.h5 ../axisem/SOLVER/boundary_faces.dat \
+    --h5 --surface discontinuity
 ```
 
 The command reads processor files in numeric order and writes 25 rows per
 face as `longitude latitude depth_km`. The `cart` input uses UTM coordinates
 and requires a zone. See [the workflow guide](workflow.md#run-axisem-simulation)
 for input filenames and coordinate conventions.
+For a partitioned `mesh.h5`, add `--h5`. The selected HDF5 boundary surface
+uses geocentric XYZ coordinates and follows the same conversion and
+rank/local-face ordering as ordinary Cube2sph input. The output remains the
+three-column `longitude latitude depth_km` format, so acoustic and elastic
+faces must be geometrically distinct and each face center must lie in its own
+material. `--surface` defaults to `discontinuity`.
 
 ## `axisemlib seismogram`
 
@@ -40,7 +48,8 @@ mpirun -n 8 axisemlib coupling param.yaml
 
 The YAML file supplies the AxiSEM run, SPECFEM database, output directory,
 time window, coordinate system, and coupling method. Example configurations
-are in `EXAMPLES/cube2sph` and `EXAMPLES/specfem3d_cart`. See
+are in `EXAMPLES/cube2sph`, `EXAMPLES/specfem3d_cart`, and
+`EXAMPLES/physics`. See
 [the workflow guide](workflow.md#getting-started-with-examples) for the file
 formats and output quantities.
 
@@ -90,6 +99,25 @@ The plot shows original and smoothed Vs, plus native Qmu when attenuation is
 included. With `--smooth-att`, the Qmu panel also shows the smoothed profile.
 The Python API accepts `generate_model(..., with_attenuation=True)` for native
 Q or `generate_model(..., smooth_attenuation=True)` for inverse-Q smoothing.
+
+## `axisemlib fit-attenuation`
+
+Fit a Q-independent generalized standard-linear-solid model and optionally
+write the coefficient file consumed by AxiSEM:
+
+```bash
+axisemlib fit-attenuation --fmin 0.001 --fmax 1 --fref 1 --N 5 --Q 100 \
+  --seed 1 --sls-out external_sls_coefs.dat --show
+```
+
+The command writes the diagnostic plot to `sls_fit.png` by default. Add
+`--show` to display it interactively, and use `--out PATH` to change the image
+filename. The target
+`--Q` controls the fit evaluation, while the exported basic coefficients are
+rescaled to Q=1 so AxiSEM and AxiBasicDB can apply the local `Qmu` and `Qkappa`.
+After installation, the equivalent standalone command is `fit-attenuation`
+with the same arguments. The former `fit-sls` command name remains available
+as a compatibility alias.
 
 ## `axisemlib prepare`
 
