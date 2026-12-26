@@ -8,7 +8,13 @@ try:
 except:
     import numpy as cp
 
-def smooth_pde(NGLL,sigma,model_list = ('vp','vs','rho'),model1d = 'ak135',element_size_km=1.0):
+def smooth_pde(NGLL,sigma,model_list = ('vp','vs','rho'),model1d = 'ak135',element_size_km=1.0,
+               *, inverse_fields=()):
+    """Diffuse model fields, optionally smoothing their reciprocals instead.
+
+    Reciprocal conversion precedes shared-node averaging. The original model
+    and returned smoothed fields retain their physical units.
+    """
     # get gll arrays
     from .libgll import get_gll
     _,wxgll,hprime = get_gll(NGLL)
@@ -18,6 +24,9 @@ def smooth_pde(NGLL,sigma,model_list = ('vp','vs','rho'),model1d = 'ak135',eleme
     nglob = np.max(ibool) + 1
     nspec = xx.shape[0]
     nm = model.shape[-1]
+    inverse_indices = [model_list.index(field) for field in inverse_fields]
+    if inverse_indices and np.any(model[:, :, inverse_indices] <= 0):
+        raise ValueError("Fields smoothed as reciprocals must be positive")
 
     # prepare C tensor
     dmin = np.min(np.diff(xx, axis=1))
@@ -52,6 +61,8 @@ def smooth_pde(NGLL,sigma,model_list = ('vp','vs','rho'),model1d = 'ak135',eleme
     d_displ = cp.zeros((nm,nspec,NGLL))
     for im in range(nm):
         temp = cp.asanyarray(model[:,:,im]).flatten()
+        if im in inverse_indices:
+            temp = 1. / temp
         temp1d = cp.bincount(d_ibool.flatten(),temp.flatten())
         temp = temp1d[d_ibool]
         d_displ[im,:,:] = temp / counter
@@ -87,6 +98,9 @@ def smooth_pde(NGLL,sigma,model_list = ('vp','vs','rho'),model1d = 'ak135',eleme
             for igll in range(NGLL):
                 iglob = ibool[ispec,igll]
                 displ[iglob,im] = temp[ispec,igll]
+
+    if inverse_indices:
+        displ[:, inverse_indices] = 1. / displ[:, inverse_indices]
 
     return model,xx,xstore,displ,core_string
 

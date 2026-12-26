@@ -1,5 +1,26 @@
 import numpy as np
 
+_MODEL_DISCONTINUITIES = {
+    'ak135': np.array([0., 20., 35., 210., 410., 660., 2740., 2889.]),
+    'prem': np.array([0., 15., 24.4, 80., 220., 400., 600., 670., 771., 2741., 2891.]),
+}
+
+
+def sample_model_on_mesh(xx, model_list, model1d):
+    """Sample each element in its own layer, retaining both sides of interfaces."""
+    from .model import ak135, prem
+
+    param_func = {'ak135': ak135, 'prem': prem}[model1d]
+    domains = np.searchsorted(_MODEL_DISCONTINUITIES[model1d], xx.mean(axis=1))
+    model = np.empty((*xx.shape, len(model_list)))
+    for ispec, domain in enumerate(domains):
+        for igll, depth in enumerate(xx[ispec]):
+            radius = 1000 * (6371 - depth)
+            for im, field in enumerate(model_list):
+                model[ispec, igll, im] = param_func(radius, field, domain)
+    return model
+
+
 def compute_jacobian(skel:np.ndarray,xi_loc):
     from .libgll import lagrange_poly
     control_loc = np.array([-1,1.])
@@ -62,28 +83,26 @@ def set_sem_model(NGLL,model_list,model1d,element_size_km=1.0):
 
     # options
     if model1d == 'ak135':
-        from .model import ak135,ak135_core_string
+        from .model import ak135_core_string
 
         # discon_loc and nspecs for each layer
         # discon_loc is up to CMB
-        model_discon = np.array([0,20,35,210,410.,660.,2740.,2889]) # dicon location
+        model_discon = _MODEL_DISCONTINUITIES[model1d]
         elem_size_in_km = element_size_km
         nspec_discon = np.int32(np.diff(model_discon) / elem_size_in_km) + 1
         #nspec_discon = np.array([20,20,60,80,60,100,30])     # no of elements in each domain
-        param_func =  ak135
 
         # core string
         core_string = ak135_core_string()
 
     elif model1d == "prem":
-        from .model import prem,prem_core_string
+        from .model import prem_core_string
         # discon_loc and nspecs for each layer
         # discon_loc is up to CMB
-        model_discon = np.array([ 0., 15., 24.4, 80., 220., 400., 600., 670.,771.,2741.,2891]) # dicon location
+        model_discon = _MODEL_DISCONTINUITIES[model1d]
         elem_size_in_km = element_size_km
         nspec_discon = np.int32(np.diff(model_discon) / elem_size_in_km) + 1
         #nspec_discon = np.array([20,20,60,80,60,100,30])     # no of elements in each domain
-        param_func =  prem
 
         # core string
         core_string = prem_core_string()
@@ -97,16 +116,7 @@ def set_sem_model(NGLL,model_list,model1d,element_size_km=1.0):
     xx,jaco,xix,ibool = _get_gll_model(skel,NGLL)
 
     # param model
-    nm = len(model_list)
-    model = np.zeros((nspec,NGLL,nm))
-    n = 0
-    for id in range(len(nspec_discon)):
-        for i in range(nspec_discon[id]):
-            for igll in range(NGLL):
-                r = 1000 * (6371 - xx[n,igll])
-                for im in range(nm):
-                    model[n,igll,im] = param_func(r,model_list[im],id+1)
-            n = n + 1
+    model = sample_model_on_mesh(xx, model_list, model1d)
 
     # return
     return model,xx,jaco,xix,ibool,core_string

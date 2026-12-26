@@ -24,7 +24,9 @@ def _validate_config(config):
 
     # --- 3. Path Validation (Conditional) ---
     # Always required
-    mandatory_paths = ['AXISEM_DIR', 'SPECFEM_DB']
+    mandatory_paths = ['AXISEM_DIR']
+    if system != 'physics':
+        mandatory_paths.append('SPECFEM_DB')
     for key in mandatory_paths:
         abs_path = resolve_path(config.get(key))
         if not abs_path or not os.path.exists(abs_path):
@@ -41,7 +43,7 @@ def _validate_config(config):
             errors.append(f"[Critical] Coupling is 'ef', but SPECFEM_DATA not found: {data_raw}")
 
     # --- 4. System & UTM Zone Validation (NEW) ---
-    valid_systems = ['cart','cube2sph']
+    valid_systems = ['cart','cube2sph','physics']
     if system not in valid_systems:
         errors.append(f"Invalid SPECFEM_SYSTEM: '{system}'. Must be {valid_systems}")
 
@@ -58,11 +60,44 @@ def _validate_config(config):
                 # strict geographic validation: Zones are 1 to 60
                 if not (1 <= utm_val <= 60):
                     errors.append(f"UTM_ZONE must be between 1 and 60. Got: {utm_val}")
-            except ValueError:
+            except (TypeError, ValueError):
                 errors.append(f"UTM_ZONE must be an integer. Got: {utm_raw}")
     
-    if config.get('coupling_method') not in ['wd', 'ef']:
+    if coupling not in ['wd', 'ef']:
         errors.append(f"Invalid coupling_method: {config.get('coupling_method')}")
+    if system == 'physics' and coupling != 'wd':
+        errors.append("SPECFEM_SYSTEM 'physics' supports only coupling_method 'wd'")
+
+    if system == 'physics':
+        from .physics_surface import PhysicsBoundaryMesh, resolve_physics_mesh
+
+        mesh_raw = config.get('SPECFEM_DB')
+        try:
+            mesh_path = resolve_physics_mesh(mesh_raw)
+            if not mesh_path.is_file():
+                errors.append(f"Physics mesh not found: {mesh_path}")
+            else:
+                surface = str(config.get('PHYSICS_SURFACE', 'discontinuity'))
+                try:
+                    with PhysicsBoundaryMesh(mesh_path, surface) as mesh:
+                        unsupported = {
+                            physics: sum(
+                                mesh.face_count(rank, physics)
+                                for rank in range(mesh.nprocs)
+                            )
+                            for physics in ('poro', 'gr')
+                        }
+                        unsupported = {
+                            name: count for name, count in unsupported.items() if count
+                        }
+                        if unsupported:
+                            errors.append(
+                                "Physics coupling supports only acoustic and elastic "
+                                f"faces; found {unsupported}")
+                except (KeyError, ValueError, OSError) as exc:
+                    errors.append(str(exc))
+        except (TypeError, ValueError):
+            errors.append(f"Invalid SPECFEM_DB: {mesh_raw}")
 
     # check if only_eq_force is exist 
     if 'only_eq_force' not in config:
@@ -74,7 +109,9 @@ def _validate_config(config):
         nt = int(config.get('nt', 0))
         if dt <= 0 or nt <= 0:
             errors.append("Time parameters (dt, nt) must be positive.")
-    except ValueError:
+        if system == 'physics' and nt < 2:
+            errors.append("Physics coupling requires nt >= 2 for resampling.")
+    except (TypeError, ValueError):
         errors.append("Time parameters must be numeric.")
 
     # --- 6. Report ---
@@ -104,9 +141,15 @@ def main(config_file: str | Path | None = None) -> int:
         param = yaml.safe_load(f)
 
     # sanity check
-    if rank ==0 :
-        _validate_config(param)
-    comm.Barrier()
+    validation_error = None
+    if rank == 0:
+        try:
+            _validate_config(param)
+        except Exception as exc:
+            validation_error = str(exc)
+    validation_error = comm.bcast(validation_error, root=0)
+    if validation_error is not None:
+        raise ValueError(validation_error)
 
     # create output dir
     if rank ==0 :
@@ -117,7 +160,11 @@ def main(config_file: str | Path | None = None) -> int:
     # make all path to absolute path
     for key in ['AXISEM_DIR','SPECFEM_DB','SPECFEM_DATA','OUTPUT_DIR']:
         if key in param:
-            param[key] = os.path.abspath(os.path.expanduser(param[key])) + '/'
+            path = os.path.abspath(os.path.expanduser(param[key]))
+            if key == 'SPECFEM_DB' and param['SPECFEM_SYSTEM'].lower() == 'physics':
+                param[key] = path
+            else:
+                param[key] = path + '/'
 
     # create functions for each coupling method
     coupling_method = param['coupling_method'].lower()
@@ -128,6 +175,9 @@ def main(config_file: str | Path | None = None) -> int:
     elif coupling_method == 'wd' and system == 'cube2sph':
         from .driver import coupling_cube2sph
         coupling_cube2sph(param)
+    elif coupling_method == 'wd' and system == 'physics':
+        from .driver import coupling_physics
+        coupling_physics(param)
     elif coupling_method == 'ef' and system == 'cube2sph':
         from .driver import equivalent_force_cube2sph
         equivalent_force_cube2sph(param)

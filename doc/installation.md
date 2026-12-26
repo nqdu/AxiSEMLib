@@ -12,11 +12,13 @@ git clone --branch AxiSEMLib https://github.com/nqdu/axisem.git
 
 Initialize the solver inputs from its templates before editing any parameter
 files. `copytemplates.sh` replaces `make_axisem.macros` and the mesher and
-solver input files:
+solver input files. Pass `release` to select
+`make_axisem.macros_release.TEMPLATE` and its optimized compiler settings;
+without that argument, the script selects the debugging template instead:
 
 ```bash
 cd axisem
-./copytemplates.sh
+./copytemplates.sh release
 ```
 
 ## Configure Macros

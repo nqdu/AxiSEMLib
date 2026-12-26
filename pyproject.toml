@@ -27,6 +27,8 @@ docs = ["sphinx>=7", "myst-parser>=2", "sphinx-rtd-theme>=2"]
 
 [project.scripts]
 axisemlib = "axisemlib.cli:main"
+fit-attenuation = "axisemlib.fit_sls:main"
+fit-sls = "axisemlib.fit_sls:main"
 
 [project.urls]
 Repository = "https://github.com/nqdu/AxiSEMLib"

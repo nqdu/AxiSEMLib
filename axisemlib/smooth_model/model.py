@@ -85,6 +85,7 @@ def ak135(r0, param, idom):
         Qmu = 84.6
         Qkappa = 1327.7
 
+    param = param.lower()
     if param=='rho':
         out = ro_ak * 1000.
     elif param=='vp':
@@ -101,9 +102,9 @@ def ak135(r0, param, idom):
         out = vs_ak * 1000.
     elif param=='eta':
         out = 1.
-    elif param=='Qmu':
+    elif param=='qmu':
         out = Qmu
-    elif param=='Qka':
+    elif param in ('qka', 'qkappa'):
         out = Qkappa
     else:
         out =None
@@ -323,13 +324,13 @@ def prem(r0, param, idom):
         return 1.0
     elif param == 'qmu':
         return Qmu
-    elif param == 'qka':
+    elif param in ('qka', 'qkappa'):
         return Qkappa
     else:
         raise ValueError(f"ERROR IN PREM_SUB FUNCTION: '{param}' NOT AN OPTION")
 
 
-def ak135_core_string():
+def ak135_core_string(with_attenuation=False):
     s = "#          Discontinuity   1, depth:    2889.00 km\n"
     n = 150
 
@@ -341,8 +342,10 @@ def ak135_core_string():
         vp0 = ak135(r,'vp',8)
         vs0= ak135(r,'vs',8)
         rho0 = ak135(r,'rho',8)
+        qka = ak135(r, 'qka', 8) if with_attenuation else 9999.
+        qmu = ak135(r, 'qmu', 8) if with_attenuation else 9999.
         s += "\t %f %f %f %f %f %f %f %f %f\n"%(r,rho0,vp0,vs0,
-                                                9999.,9999.,vp0,vs0,1.)
+                                                qka,qmu,vp0,vs0,1.)
     # ICB -> CORE
     s += "#          Discontinuity   2, depth:    5154.00 km\n"
     z = np.linspace(1217,0,n)
@@ -352,8 +355,10 @@ def ak135_core_string():
         vp0 = ak135(r,'vp',9)
         vs0= ak135(r,'vs',9)
         rho0 = ak135(r,'rho',9)
+        qka = ak135(r, 'qka', 9) if with_attenuation else 9999.
+        qmu = ak135(r, 'qmu', 9) if with_attenuation else 9999.
         s += "\t %f %f %f %f %f %f %f %f %f\n"%(r,rho0,vp0,vs0,
-                                                9999.,9999.,vp0,vs0,1.)
+                                                qka,qmu,vp0,vs0,1.)
 
     return s
 
@@ -390,7 +395,7 @@ def prem_aniso_core_string():
 
     return s
 
-def prem_core_string():
+def prem_core_string(with_attenuation=False):
     s = "#          Discontinuity   1, depth:    2891.00 km\n"
     n = 150
 
@@ -404,9 +409,11 @@ def prem_core_string():
         vsv0 = prem(r,'vsv',11)
         vsh0 = prem(r,'vsh',11)
         rho0 = prem(r,'rho',11)
+        qka = prem(r, 'qka', 11) if with_attenuation else 9999.
+        qmu = prem(r, 'qmu', 11) if with_attenuation else 9999.
 
         s += "\t %f %f %f %f %f %f %f %f %f\n"%(r,rho0,vpv0,vsv0,
-                                                9999.,9999.,vph0,vsh0,1.)
+                                                qka,qmu,vph0,vsh0,1.)
     # ICB -> CORE
     s += "#          Discontinuity   2, depth:    5149.50 km\n"
     z = np.linspace(1221.5,0,n)
@@ -418,7 +425,9 @@ def prem_core_string():
         vsv0 = prem(r,'vsv',11)
         vsh0 = prem(r,'vsh',11)
         rho0 = prem(r,'rho',11)
+        qka = prem(r, 'qka', 12) if with_attenuation else 9999.
+        qmu = prem(r, 'qmu', 12) if with_attenuation else 9999.
         s += "\t %f %f %f %f %f %f %f %f %f\n"%(r,rho0,vpv0,vsv0,
-                                                9999.,9999.,vph0,vsh0,1.)
+                                                qka,qmu,vph0,vsh0,1.)
 
     return s
